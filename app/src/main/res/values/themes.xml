@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.S24Monitor" parent="android:Theme.Material.NoActionBar" />
+</resources>
