@@ -15,6 +15,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 enum class Conn { IDLE, CONNECTED }
+enum class MonitorMode(val intervalMs: Long, val title: String, val detail: String) {
+    LOW(5000L, "저부하", "5초 간격"),
+    NORMAL(2000L, "일반", "2초 간격"),
+    DETAIL(1000L, "상세", "1초 간격"),
+}
 
 data class Ui(
     val theme: ThemeKind = ThemeKind.ONE_UI,
@@ -32,6 +37,9 @@ data class Ui(
     val found: String = "",            // 자동 감지된 연결 서비스 "ip:port" (없으면 빈 문자열)
     val pkg: String = "com.pubg.krmobile",
     val autoOpt: Boolean = false,
+    val monitorMode: MonitorMode = MonitorMode.LOW,
+    val autoStopOnGameExit: Boolean = false,
+    val monitorActive: Boolean = false,
     val log: List<String> = emptyList(),
     // 앱 선택 창
     val pickerOpen: Boolean = false,
@@ -48,6 +56,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             connHost = prefs.getString("host", "") ?: "",
             connPort = prefs.getString("cport", "") ?: "",
             pkg = prefs.getString("pkg", null) ?: "com.pubg.krmobile",
+            monitorMode = runCatching { MonitorMode.valueOf(prefs.getString("monitor_mode", "LOW") ?: "LOW") }.getOrDefault(MonitorMode.LOW),
+            autoStopOnGameExit = prefs.getBoolean("auto_stop_game_exit", false),
         )
     )
     val ui: StateFlow<Ui> = _ui
@@ -63,6 +73,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var foundConn: Pair<String, Int>? = null
 
     fun edit(f: (Ui) -> Ui) { _ui.update(f) }
+
+    fun setMonitorMode(mode: MonitorMode) {
+        prefs.edit().putString("monitor_mode", mode.name).apply()
+        _ui.update { it.copy(monitorMode = mode) }
+    }
+
+    fun setAutoStopOnGameExit(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_stop_game_exit", enabled).apply()
+        _ui.update { it.copy(autoStopOnGameExit = enabled) }
+    }
+
+    fun stopMonitoring() {
+        pollJob?.cancel()
+        pollJob = null
+        _ui.update { it.copy(monitorActive = false) }
+        msg("모니터링을 중지했어요. ADB 연결은 유지됩니다.")
+    }
+
+    fun resumeMonitoring() {
+        val currentLink = link ?: return msg("먼저 S24에 연결하세요.")
+        if (_ui.value.monitorActive) return
+        startLink(currentLink, _ui.value.demo)
+    }
 
     fun editPair(host: String? = null, port: String? = null, code: String? = null) {
         if (host != null || port != null) pairEdited = true
@@ -205,7 +238,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         client = null
         getApplication<Application>().getSharedPreferences("adb_keys", Context.MODE_PRIVATE).edit().clear().apply()
         prefs.edit().remove("chg_sign").apply()
-        _ui.update { it.copy(conn = Conn.IDLE, demo = false, metrics = Metrics(), fpsHistory = emptyList()) }
+        _ui.update { it.copy(conn = Conn.IDLE, demo = false, metrics = Metrics(), fpsHistory = emptyList(), monitorActive = false) }
         msg("페어링 정보를 지웠어요. S24 무선 디버깅 → 페어링된 기기에서 ‘S24Monitor’도 삭제한 뒤, 1번부터 다시 페어링하세요.")
     }
 
@@ -216,7 +249,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         try { link?.close() } catch (_: Throwable) {}
         link = null
         _ui.update {
-            it.copy(conn = Conn.IDLE, demo = false, metrics = Metrics(), fpsHistory = emptyList(),
+            it.copy(conn = Conn.IDLE, demo = false, metrics = Metrics(), fpsHistory = emptyList(), monitorActive = false,
                 pickerOpen = false, apps = emptyList())
         }
     }
@@ -228,7 +261,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         pollJob?.cancel()
         link = l
         _ui.update {
-            it.copy(conn = Conn.CONNECTED, demo = demo, metrics = Metrics(), fpsHistory = emptyList(),
+            it.copy(conn = Conn.CONNECTED, demo = demo, monitorActive = true, metrics = Metrics(), fpsHistory = emptyList(),
                 message = "", apps = emptyList(), pickerOpen = false)
         }
         pollJob = viewModelScope.launch(Dispatchers.IO) {
@@ -236,10 +269,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             var fails = 0
             var lastFg: String? = null
             var lastErr: Throwable? = null
+            var selectedGameSeen = false
+            var gameExitMisses = 0
             while (isActive) {
                 val t0 = SystemClock.elapsedRealtime()
                 try {
-                    val m = l.poll(n % 3 == 0)
+                    val m = l.poll(true)
                     n++
                     fails = 0
                     val prev = _ui.value.metrics
@@ -247,7 +282,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         cpuTemp = m.cpuTemp ?: prev.cpuTemp,
                         skinTemp = m.skinTemp ?: prev.skinTemp,
                         thermalStatus = m.thermalStatus ?: prev.thermalStatus,
-                        fgPkg = m.fgPkg ?: prev.fgPkg,
+                        fgPkg = m.fgPkg,
                     )
                     _ui.update { s ->
                         s.copy(
@@ -257,6 +292,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     val s = _ui.value
                     if (s.autoOpt && merged.fgPkg == cleanPkg() && lastFg != merged.fgPkg) optimize()
+                    if (merged.fgPkg == cleanPkg()) {
+                        selectedGameSeen = true
+                        gameExitMisses = 0
+                    } else if (selectedGameSeen) {
+                        gameExitMisses++
+                    }
+                    if (s.autoStopOnGameExit && selectedGameSeen && gameExitMisses >= 2) {
+                        _ui.update { it.copy(monitorActive = false, message = "선택한 게임이 종료되어 모니터링을 자동 중지했어요. ADB 연결은 유지됩니다.") }
+                        pollJob = null
+                        return@launch
+                    }
                     lastFg = merged.fgPkg
                 } catch (e: Throwable) {
                     lastErr = e
@@ -268,7 +314,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         return@launch
                     }
                 }
-                delay((1000 - (SystemClock.elapsedRealtime() - t0)).coerceAtLeast(100))
+                val interval = _ui.value.monitorMode.intervalMs
+                delay((interval - (SystemClock.elapsedRealtime() - t0)).coerceAtLeast(100))
             }
         }
     }
@@ -301,10 +348,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .map { it.removePrefix("package:").trim() }
                 .filter { it.isNotEmpty() }
                 .distinct()
-                .map { AppEntry(it, KnownApps.label(it)) }
+                .map { pkg -> AppEntry(pkg, resolveAppLabel(pkg)) }
                 .sortedWith(compareBy<AppEntry> { it.label == null }.thenBy { (it.label ?: it.pkg).lowercase() })
                 .toList()
             _ui.update { it.copy(apps = entries, appsLoading = false) }
+        }
+    }
+
+    /**
+     * 연결된 기기의 패키지 목록은 ADB로 가져옵니다.
+     * 표시 이름은 우선 내장 게임 이름표를 사용하고, 같은 기기에서 실행 중인 경우
+     * Android PackageManager로 실제 앱 이름을 가져옵니다.
+     * 원격 기기에만 설치된 일반 앱은 ADB가 앱 라벨 문자열을 직접 제공하지 않으므로
+     * 패키지명을 표시합니다.
+     */
+    private fun resolveAppLabel(pkg: String): String? {
+        KnownApps.label(pkg)?.let { return it }
+        return try {
+            val pm = getApplication<Application>().packageManager
+            val info = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                pm.getApplicationInfo(pkg, android.content.pm.PackageManager.ApplicationInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(pkg, 0)
+            }
+            pm.getApplicationLabel(info).toString().takeIf { it.isNotBlank() && it != pkg }
+        } catch (_: Throwable) {
+            null
         }
     }
 

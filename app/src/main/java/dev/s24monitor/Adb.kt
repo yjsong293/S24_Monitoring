@@ -11,7 +11,7 @@ import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import org.conscrypt.Conscrypt
-import java.io.ByteArrayInputStream
+import java.io.ByteArrayInputStream\nimport java.io.ByteArrayOutputStream\nimport java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.math.BigInteger
@@ -89,9 +89,32 @@ class AdbShellClient(ctx: Context) {
 
     fun connect(host: String, port: Int): Boolean = manager.connect(host, port)
 
+    /**
+     * libadb-android 3.1.1은 원격 명령이 정상 종료되어도 마지막 CLSE 패킷을
+     * 처리하는 과정에서 IOException("Stream closed")를 던지는 경우가 있습니다.
+     * 이 예외를 일반적인 EOF처럼 처리하되, 그 외의 I/O 오류는 그대로 전달합니다.
+     */
     fun shell(cmd: String): String {
         manager.openStream("shell:$cmd").use { stream ->
-            return stream.openInputStream().bufferedReader().readText()
+            val input = stream.openInputStream()
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+
+            while (true) {
+                val count = try {
+                    input.read(buffer)
+                } catch (e: IOException) {
+                    if (e.message?.contains("Stream closed", ignoreCase = true) == true) {
+                        -1
+                    } else {
+                        throw e
+                    }
+                }
+
+                if (count < 0) break
+                if (count > 0) output.write(buffer, 0, count)
+            }
+            return output.toString(Charsets.UTF_8.name())
         }
     }
 
@@ -146,7 +169,7 @@ class AdbLink(private val c: AdbShellClient, private val tracker: BatteryTracker
         val raw = lock.withLock { c.shell(Cmd.poll(slow)) }
         val s = Parsers.sections(raw)
 
-        s["TOP"]?.let { Parsers.top(it) }?.let { fg = it }
+        fg = s["TOP"]?.let { Parsers.top(it) }
         val thermal = s["THERMAL"]?.let { Parsers.thermal(it) }
         val layer = Parsers.pickLayer(Parsers.layers(s["SF"].orEmpty()), fg)
 

@@ -85,7 +85,8 @@ fun TopBar(s: Ui, vm: MainViewModel) {
     val status = when {
         s.conn != Conn.CONNECTED -> "연결 필요"
         s.demo -> "데모 모드"
-        else -> "S24 연결됨"
+        s.monitorActive -> "S24 연결됨 · 모니터링 중"
+        else -> "S24 연결됨 · 모니터링 중지"
     }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
@@ -222,6 +223,46 @@ fun Dashboard(s: Ui, vm: MainViewModel) {
         horizontalArrangement = Arrangement.spacedBy(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            AppCard(Modifier.fillMaxWidth(), "모니터링 설정") {
+                T("수집 간격을 길게 설정할수록 ADB 명령 실행 빈도가 줄어듭니다.", 12.sp, color = p.sub)
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MonitorMode.values().forEach { mode ->
+                        AppButton(
+                            "${mode.title} (${mode.detail})",
+                            { vm.setMonitorMode(mode) },
+                            kind = if (s.monitorMode == mode) BtnKind.PRIMARY else BtnKind.SECONDARY,
+                        )
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        T("게임 종료 시 자동 중지", 14.sp, FontWeight.SemiBold)
+                        T("선택한 게임이 화면에서 사라진 상태가 2회 연속 확인되면 모니터링을 멈춥니다.", 12.sp, color = p.sub)
+                    }
+                    Switch(
+                        checked = s.autoStopOnGameExit,
+                        onCheckedChange = { vm.setAutoStopOnGameExit(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = p.accent, checkedThumbColor = p.onAccent),
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (s.monitorActive) {
+                        AppButton("모니터링 중지", { vm.stopMonitoring() }, kind = BtnKind.SECONDARY)
+                    } else {
+                        AppButton("모니터링 다시 시작", { vm.resumeMonitoring() })
+                    }
+                }
+            }
+        }
         item(span = { GridItemSpan(maxLineSpan) }) {
             AppCard(Modifier.fillMaxWidth(), "화면 프레임") {
                 Row(
@@ -428,7 +469,7 @@ fun AppPickerDialog(s: Ui, vm: MainViewModel) {
                     items(list, key = { it.pkg }) { a -> AppRow(a, a.pkg == s.pkg) { vm.selectApp(a.pkg) } }
                 }
             }
-            T("앱 이름은 ADB로 가져올 수 없어서, 잘 알려진 게임만 이름으로 보이고 나머지는 패키지 이름으로 보여요.", 12.sp, color = p.sub)
+            T("앱 이름은 내장 이름표 또는 이 기기의 앱 정보에서 확인할 수 있는 경우 표시됩니다. 원격 S24에만 설치된 앱은 패키지 이름으로 표시될 수 있어요.", 12.sp, color = p.sub)
             AppButton("닫기", { vm.closePicker() }, Modifier.fillMaxWidth(), BtnKind.SECONDARY)
         }
     }
